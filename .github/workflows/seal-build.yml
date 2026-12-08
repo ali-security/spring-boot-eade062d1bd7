@@ -1,0 +1,127 @@
+name: "Seal build"
+
+# Authored for the sealed build: upstream builds and tests on Concourse (ci/pipeline.yml:
+# build (JDK 8), jdk11-build, jdk17-build and jdk18-build (Gradle on JDK 11 with a JDK 17/18
+# toolchain), windows-build (JDK 8)), not on GitHub Actions. Each job mirrors
+# ci/scripts/build-project.sh (./gradlew --no-daemon --max-workers=4 ...), scoped to the
+# spring-boot module (the published artifact) and spring-boot-actuator-autoconfigure (home of the
+# security EndpointRequest classes). JDK versions are the ones upstream's CI images install
+# (ci/images/get-jdk-url.sh); later JDK updates disable the TLS_RSA_* cipher suites that
+# UndertowServletWebServerFactoryTests uses.
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Gradle test task selector, e.g. ':spring-boot-project:spring-boot:test --tests FooTests'; empty runs the full suites"
+        required: false
+        default: ""
+
+env:
+  GRADLE_OPTS: -Dorg.gradle.internal.launcher.welcomeMessageEnabled=false
+
+jobs:
+  build:
+    name: "Build jar + test (Linux, JDK 8)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8.0.332+9"
+          cache: gradle
+      - name: Prepare fork build (repo.spring.io is no longer anonymously readable)
+        shell: bash
+        run: bash .github/seal-prepare.sh
+      - name: Build jar and run tests
+        shell: bash
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            ./gradlew --no-daemon --max-workers=4 --no-build-cache --console=plain -I "$RUNNER_TEMP/test-results.gradle" \
+              :spring-boot-project:spring-boot:jar ${{ inputs.test-filter }}
+          else
+            ./gradlew --no-daemon --max-workers=4 --no-build-cache --console=plain -I "$RUNNER_TEMP/test-results.gradle" \
+              :spring-boot-project:spring-boot:jar \
+              :spring-boot-project:spring-boot:test \
+              :spring-boot-project:spring-boot-actuator-autoconfigure:test
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: spring-boot-jar
+          path: spring-boot-project/spring-boot/build/libs/spring-boot-2.7.0.jar
+          if-no-files-found: error
+
+  test:
+    name: "Test (${{ matrix.name }})"
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: "Linux, JDK 11"
+            os: ubuntu-latest
+            java: "11.0.15+10"
+            toolchain: ""
+            tasks: ":spring-boot-project:spring-boot:test :spring-boot-project:spring-boot-actuator-autoconfigure:test"
+          - name: "Linux, JDK 11 + JDK 17 toolchain"
+            os: ubuntu-latest
+            # 17.0.5 rather than the image's 17.0.3: 17.0.3 throws an NPE in jdk.internal.platform
+            # cgroup detection on the runner's cgroup v2 host, which breaks micrometer ProcessorMetrics.
+            java: |
+              17.0.5+8
+              11.0.15+10
+            toolchain: "17"
+            tasks: ":spring-boot-project:spring-boot:test :spring-boot-project:spring-boot-actuator-autoconfigure:test"
+          - name: "Linux, JDK 11 + JDK 18 toolchain"
+            os: ubuntu-latest
+            java: |
+              18.0.1+10
+              11.0.15+10
+            toolchain: "18"
+            # JDK 18 never got the cgroup v2 detection fix (JDK-8286212 shipped in 19 and was backported
+            # to 17.0.5/11), so its container support throws an NPE on the runner's cgroup v2 host.
+            test-jvm-args: "-XX:-UseContainerSupport"
+            tasks: ":spring-boot-project:spring-boot:test :spring-boot-project:spring-boot-actuator-autoconfigure:test"
+          # Latest JDK 8 rather than the image's 8u332: on Windows runners 8u332 makes every Undertow
+          # servlet/reactive server test fail with NoHttpResponseException / PrematureCloseException
+          # and the suite then hangs.
+          - name: "Windows, JDK 8"
+            os: windows-latest
+            java: "8"
+            toolchain: ""
+            tasks: ":spring-boot-project:spring-boot:test"
+    steps:
+      # spring-boot-gradle-plugin test resources exceed Windows' 260-char MAX_PATH on checkout.
+      - name: Enable long paths for git (Windows)
+        if: runner.os == 'Windows'
+        run: git config --system core.longpaths true
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+          cache: gradle
+      - name: Prepare fork build (repo.spring.io is no longer anonymously readable)
+        shell: bash
+        run: bash .github/seal-prepare.sh
+      - name: Run tests
+        shell: bash
+        env:
+          SEAL_TEST_JVM_ARGS: ${{ matrix.test-jvm-args }}
+        run: |
+          TOOLCHAIN_ARGS=()
+          if [ -n "${{ matrix.toolchain }}" ]; then
+            # Same flags as ci/scripts/build-project.sh when /opt/openjdk-toolchain is present.
+            TOOLCHAIN_HOME_VAR="JAVA_HOME_${{ matrix.toolchain }}_X64"
+            TOOLCHAIN_ARGS=(-PtoolchainVersion=${{ matrix.toolchain }} -Porg.gradle.java.installations.auto-detect=false \
+              -Porg.gradle.java.installations.auto-download=false -Porg.gradle.java.installations.paths="${!TOOLCHAIN_HOME_VAR}")
+          fi
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            ./gradlew --no-daemon --max-workers=4 --no-build-cache --console=plain -I "$RUNNER_TEMP/test-results.gradle" \
+              "${TOOLCHAIN_ARGS[@]}" ${{ inputs.test-filter }}
+          else
+            ./gradlew --no-daemon --max-workers=4 --no-build-cache --console=plain -I "$RUNNER_TEMP/test-results.gradle" \
+              "${TOOLCHAIN_ARGS[@]}" ${{ matrix.tasks }}
+          fi
