@@ -23,15 +23,22 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFileAttributeView;
 import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.UserPrincipal;
+import java.util.EnumSet;
 import java.util.Set;
 
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.DisabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 
+import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.util.FileSystemUtils;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatIllegalStateException;
 
 /**
  * Tests for {@link ApplicationTemp}.
@@ -83,6 +90,54 @@ class ApplicationTempTests {
 			assertDirectoryPermissions(path);
 			assertDirectoryPermissions(temp.getDir("sub").toPath());
 		}
+	}
+
+	@Test
+	@DisabledOnOs(OS.WINDOWS)
+	void whenDirectoryExistsWithWrongPermissionsGetDirThrows() throws IOException {
+		ApplicationTemp temp = new ApplicationTemp();
+		Path path = temp.getDir().toPath();
+		Files.getFileAttributeView(path, PosixFileAttributeView.class)
+				.setPermissions(EnumSet.allOf(PosixFilePermission.class));
+		assertThatIllegalStateException().isThrownBy(new ApplicationTemp()::getDir)
+				.withMessageContaining("does not have the permissions");
+		FileSystemUtils.deleteRecursively(path);
+	}
+
+	@Test
+	@DisabledOnOs(OS.WINDOWS)
+	void whenDirectoryExistsWithWrongOwnerGetDirThrows() throws IOException {
+		ApplicationTemp temp = new ApplicationTemp();
+		Path path = temp.getDir().toPath();
+		ApplicationTemp otherOwner = new ApplicationTemp();
+		ReflectionTestUtils.setField(otherOwner, "directoryOwner", new UserPrincipal() {
+
+			@Override
+			public String getName() {
+				return "other-user";
+			}
+
+		});
+		assertThatIllegalStateException().isThrownBy(otherOwner::getDir)
+				.withMessageContaining("is not owned by other-user");
+		FileSystemUtils.deleteRecursively(path);
+	}
+
+	@Test
+	void whenSymlinkExistsInDirectoryLocationGetDirThrows() throws IOException {
+		ApplicationTemp temp = new ApplicationTemp();
+		Path path = temp.getDir().toPath();
+		FileSystemUtils.deleteRecursively(path);
+		Path linkTarget = Files.createTempDirectory("application-test-tests");
+		try {
+			Files.createSymbolicLink(path, linkTarget);
+		}
+		catch (Exception ex) {
+			Assumptions.assumeTrue(false, "Symlink creation not supported");
+		}
+		assertThatIllegalStateException().isThrownBy(new ApplicationTemp()::getDir)
+				.withMessageContaining("already exists but it is not a directory");
+		FileSystemUtils.deleteRecursively(path);
 	}
 
 	private void assertDirectoryPermissions(Path path) throws IOException {
